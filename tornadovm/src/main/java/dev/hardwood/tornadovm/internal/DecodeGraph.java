@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import dev.hardwood.metadata.CompressionCodec;
 import dev.hardwood.metadata.PhysicalType;
 import dev.hardwood.reader.ParquetReadException;
 import dev.hardwood.schema.ColumnSchema;
@@ -29,6 +30,8 @@ import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
+import uk.ac.manchester.tornado.nvcomp.NvComp;
+import uk.ac.manchester.tornado.nvcomp.NvCompCodec;
 
 /// The device side of a scan: one task graph decoding every projected column of a row group
 /// ([DeviceKernels]) from buffers sized for the largest row group seen so far. A row group that
@@ -74,6 +77,7 @@ public final class DecodeGraph implements AutoCloseable {
     private final TornadoDevice device;
     private final Executor executor;
     private final Extension extension;
+    private final boolean deviceDecompress;
     private Buffers buffers;
 
     /// @param executor runs the host's writes of the columns into the device buffers
@@ -83,6 +87,13 @@ public final class DecodeGraph implements AutoCloseable {
 
     /// @param extension tasks to run on the decoded columns, `null` for none
     public DecodeGraph(List<ColumnSchema> columns, TornadoDevice device, Executor executor, Extension extension) {
+        this(columns, device, executor, extension, false);
+    }
+
+    /// A graph whose row groups may hold pages the device decompresses ([PageTable#compressedPages])
+    /// when `deviceDecompress` is set: it then holds an nvCOMP decompression before the decode.
+    public DecodeGraph(List<ColumnSchema> columns, TornadoDevice device, Executor executor, Extension extension,
+                       boolean deviceDecompress) {
         if (columns.isEmpty()) {
             throw new IllegalArgumentException("A decode graph decodes at least one column");
         }
@@ -90,15 +101,19 @@ public final class DecodeGraph implements AutoCloseable {
         this.device = device;
         this.executor = executor;
         this.extension = extension;
+        this.deviceDecompress = deviceDecompress;
     }
 
     /// Decodes `table` on the device, growing the buffers first where it does not fit.
     ///
     /// @throws ParquetReadException if a dictionary id names no entry of its dictionary
     public void decode(PageTable table) {
+        if (table.compressedPages() > 0 && !deviceDecompress) {
+            throw new IllegalArgumentException("Row group has pages to decompress on the device, which this graph does not");
+        }
         if (buffers == null || !buffers.fits(table)) {
             Buffers grown = Buffers.allocate(columns, table, buffers, device, "hardwoodScan" + GRAPHS.getAndIncrement(),
-                    extension);
+                    extension, deviceDecompress);
             if (buffers != null) {
                 buffers.close();
             }
@@ -141,7 +156,17 @@ public final class DecodeGraph implements AutoCloseable {
     private static final class Buffers {
 
         final int rowCapacity;
+        final ByteArray host;
         final ByteArray data;
+        final ByteArray compressed;
+        final LongArray compressedOffsets;
+        final LongArray plainOffsets;
+        final IntArray chunkCount = new IntArray(1);
+        final IntArray sizes = new IntArray(3);
+        final IntArray hostRuns;
+        final CompressionCodec codec;
+        final WorkerGrid1D copyGrid;
+        final WorkerGrid1D parseGrid;
         final IntArray pages;
         final IntArray runs;
         final IntArray vmap;
@@ -153,12 +178,20 @@ public final class DecodeGraph implements AutoCloseable {
         final TornadoExecutionPlan plan;
         TornadoExecutionResult result;
 
-        private Buffers(int rowCapacity, long dataBytes, int pageInts, int runInts, int vmapInts, List<ColumnSchema> columns,
-                        TornadoDevice device, String name, Extension extension) {
+        private Buffers(int rowCapacity, long hostBytes, long dataBytes, long compressedBytes, int chunks,
+                        CompressionCodec codec, int pageInts, int runInts, int hostRunInts, int vmapInts,
+                        List<ColumnSchema> columns,
+                        TornadoDevice device, String name, Extension extension, boolean deviceDecompress) {
             this.rowCapacity = rowCapacity;
+            this.host = new ByteArray(hostBytes);
             this.data = new ByteArray(dataBytes);
+            this.compressed = new ByteArray(compressedBytes);
+            this.compressedOffsets = new LongArray(chunks + 1);
+            this.plainOffsets = new LongArray(chunks + 1);
+            this.codec = codec;
             this.pages = new IntArray(pageInts);
             this.runs = new IntArray(runInts);
+            this.hostRuns = new IntArray(hostRunInts);
             this.vmap = new IntArray(vmapInts);
             int n = columns.size();
             this.meta = new IntArray[n];
@@ -166,9 +199,25 @@ public final class DecodeGraph implements AutoCloseable {
             this.valid = new ByteArray[n];
             this.grids = new WorkerGrid1D[n];
             KernelContext context = new KernelContext();
+            // the host's bytes go up and are copied into `data`, where the device decompresses the
+            // other pages after them; `data` itself never crosses to or from the host
             TaskGraph graph = new TaskGraph(name)
-                    .transferToDevice(DataTransferMode.EVERY_EXECUTION, data, pages, runs, vmap, errors);
+                    .transferToDevice(DataTransferMode.EVERY_EXECUTION, host, hostRuns, sizes, pages, vmap, errors)
+                    .task("copyHost", DeviceKernels::copyHost, context, host, hostRuns, sizes, data, runs);
             GridScheduler scheduler = new GridScheduler();
+            copyGrid = new WorkerGrid1D(roundUp(Math.toIntExact(Math.max(Math.max(hostBytes, hostRunInts), 1))));
+            copyGrid.setLocalWork(BLOCK, 1, 1);
+            scheduler.addWorkerGrid(name + ".copyHost", copyGrid);
+            if (deviceDecompress) {
+                graph.transferToDevice(DataTransferMode.EVERY_EXECUTION, compressed, compressedOffsets, plainOffsets,
+                                chunkCount)
+                        .libraryTask("decompress", NvComp::decompress, nvcomp(codec), compressed, compressedOffsets,
+                                data, plainOffsets, chunkCount);
+            }
+            graph.task("parsePages", DeviceKernels::parsePages, context, data, pages, runs, sizes, errors);
+            parseGrid = new WorkerGrid1D(roundUp(Math.max(pageInts / DeviceKernels.PAGE_INTS, 1)));
+            parseGrid.setLocalWork(BLOCK, 1, 1);
+            scheduler.addWorkerGrid(name + ".parsePages", parseGrid);
             for (int i = 0; i < n; i++) {
                 meta[i] = new IntArray(DeviceKernels.META_INTS);
                 valid[i] = new ByteArray(rowCapacity);
@@ -228,20 +277,32 @@ public final class DecodeGraph implements AutoCloseable {
         }
 
         static Buffers allocate(List<ColumnSchema> columns, PageTable table, Buffers previous, TornadoDevice device,
-                                String name, Extension extension) {
+                                String name, Extension extension, boolean deviceDecompress) {
             int rows = Math.max(table.rows(), 1);
+            long hostBytes = Math.max(table.hostBytes(), 8);
             long data = Math.max(table.dataBytes(), 8);
+            long compressedBytes = Math.max(table.compressedBytes(), 8);
+            int chunks = Math.max(table.compressedPages(), 1);
+            CompressionCodec codec = table.codec() != null ? table.codec()
+                    : previous != null ? previous.codec : CompressionCodec.ZSTD;
             int pageInts = Math.max(table.pageCount() * DeviceKernels.PAGE_INTS, DeviceKernels.PAGE_INTS);
             int runInts = Math.max(table.runInts(), DeviceKernels.RUN_INTS);
+            int hostRunInts = Math.max(table.hostRunInts(), DeviceKernels.RUN_INTS);
             int vmapInts = Math.max(table.vmapInts(), 1);
             if (previous != null) {
                 rows = grown(previous.rowCapacity, rows);
+                hostBytes = grown(previous.host.getSizeLong(), hostBytes);
                 data = grown(previous.data.getSizeLong(), data);
+                compressedBytes = grown(previous.compressed.getSizeLong(), compressedBytes);
+                chunks = grown(previous.compressedOffsets.getSize() - 1, chunks);
                 pageInts = grown(previous.pages.getSize(), pageInts);
                 runInts = grown(previous.runs.getSize(), runInts);
+                hostRunInts = grown(previous.hostRuns.getSize(), hostRunInts);
                 vmapInts = grown(previous.vmap.getSize(), vmapInts);
             }
-            return new Buffers(rows, data, pageInts, runInts, vmapInts, columns, device, name, extension);
+            return new Buffers(rows, hostBytes, data, compressedBytes, chunks, codec, pageInts, runInts, hostRunInts,
+                    vmapInts,
+                    columns, device, name, extension, deviceDecompress);
         }
 
         private static int grown(int capacity, int need) {
@@ -254,13 +315,24 @@ public final class DecodeGraph implements AutoCloseable {
 
         boolean fits(PageTable table) {
             return table.rows() <= rowCapacity && table.dataBytes() <= data.getSizeLong()
+                    && table.hostBytes() <= host.getSizeLong() && table.compressedBytes() <= compressed.getSizeLong()
+                    && table.compressedPages() < compressedOffsets.getSize()
+                    && (table.codec() == null || table.codec() == codec)
                     && (long) table.pageCount() * DeviceKernels.PAGE_INTS <= pages.getSize()
-                    && table.runInts() <= runs.getSize() && table.vmapInts() <= vmap.getSize();
+                    && table.runInts() <= runs.getSize() && table.hostRunInts() <= hostRuns.getSize()
+                    && table.vmapInts() <= vmap.getSize();
         }
 
         void run(PageTable table, List<ColumnSchema> columns, Executor executor, Extension extension) {
-            table.write(data, pages, runs, vmap, executor);
+            table.write(host, compressed, compressedOffsets, plainOffsets, pages, hostRuns, vmap, executor);
             errors.set(0, 0);
+            chunkCount.set(0, table.compressedPages());
+            sizes.set(0, Math.toIntExact(table.hostBytes()));
+            sizes.set(1, table.pageCount());
+            sizes.set(2, table.hostRunInts());
+            copyGrid.setGlobalWork(roundUp(Math.toIntExact(Math.max(Math.max(table.hostBytes(), table.hostRunInts()), 1))),
+                    1, 1);
+            parseGrid.setGlobalWork(roundUp(Math.max(table.pageCount(), 1)), 1, 1);
             for (int i = 0; i < meta.length; i++) {
                 meta[i].set(DeviceKernels.M_ROWS, table.rows());
                 meta[i].set(DeviceKernels.M_FIRST_PAGE, table.firstPage(i));
@@ -275,6 +347,9 @@ public final class DecodeGraph implements AutoCloseable {
             }
             result = plan.execute();
             int bad = errors.get(0);
+            if (bad < 0) {
+                throw new DeviceParseException(-1 - bad);
+            }
             if (bad != 0) {
                 throw new ParquetReadException("A dictionary id of row " + (bad - 1)
                         + " of the row group is outside its dictionary");
@@ -291,6 +366,14 @@ public final class DecodeGraph implements AutoCloseable {
             catch (Exception e) {
                 throw new IllegalStateException("Could not free the scan's device buffers", e);
             }
+        }
+
+        private static NvCompCodec nvcomp(CompressionCodec codec) {
+            return switch (codec) {
+                case ZSTD -> NvCompCodec.ZSTD;
+                case SNAPPY -> NvCompCodec.SNAPPY;
+                default -> throw new IllegalArgumentException("nvCOMP does not decompress " + codec);
+            };
         }
 
         private static int roundUp(int rows) {

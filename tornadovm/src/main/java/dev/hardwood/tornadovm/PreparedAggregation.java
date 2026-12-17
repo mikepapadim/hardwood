@@ -22,6 +22,7 @@ import dev.hardwood.reader.FilterPredicate;
 import dev.hardwood.schema.ColumnSchema;
 import dev.hardwood.schema.FileSchema;
 import dev.hardwood.tornadovm.internal.Accumulator;
+import dev.hardwood.tornadovm.internal.DecodeGraph;
 import dev.hardwood.tornadovm.internal.HostAggregates;
 import dev.hardwood.tornadovm.internal.NativeQuery;
 import dev.hardwood.tornadovm.internal.QueryExtension;
@@ -53,6 +54,8 @@ public final class PreparedAggregation implements AutoCloseable {
     private QueryPlan query;
     private NativeQuery cudf;
     private QueryExtension cudfExtension;
+    private QueryExtension kernelsExtension;
+    private DecodeGraph kernels;
     private boolean closed;
 
     /// @param schema the schema to compile for, `null` to compile for the first run's first file
@@ -111,8 +114,7 @@ public final class PreparedAggregation implements AutoCloseable {
             GpuScan.close(metadata, inputs);
             return result(accumulator);
         }
-        try (GpuScan scan = GpuScan.withQuery(context, inputs, metadata, plan, options,
-                new QueryExtension(query, accumulator))) {
+        try (GpuScan scan = kernelsScan(inputs, metadata, plan, accumulator)) {
             while (scan.next()) {
                 DeviceTable table = scan.table();
                 if (!table.columns().get(0).decodedOnDevice()) {
@@ -133,6 +135,24 @@ public final class PreparedAggregation implements AutoCloseable {
             cudf.close();
             cudf = null;
         }
+        if (kernels != null) {
+            kernels.close();
+            kernels = null;
+        }
+    }
+
+    /// A scan of `plan` on the decode graph kept from an earlier run, merging into `accumulator`:
+    /// the graph's device buffers and plan are built on the first run and reused after it.
+    private GpuScan kernelsScan(List<InputFile> inputs, FileMetadataCache metadata, ScanPlan plan,
+                                Accumulator accumulator) {
+        if (kernelsExtension == null) {
+            kernelsExtension = new QueryExtension(query, accumulator);
+            kernels = GpuScan.graphFor(context, plan, options, kernelsExtension);
+        }
+        kernelsExtension.accumulateInto(accumulator);
+        return kernels == null
+                ? GpuScan.withQuery(context, inputs, metadata, plan, options, kernelsExtension)
+                : GpuScan.withQuery(context, inputs, metadata, plan, options, kernelsExtension, kernels);
     }
 
     /// The cuDF read for `plan`, kept from an earlier run where it takes `plan`, merging into

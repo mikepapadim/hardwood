@@ -20,12 +20,14 @@ import java.util.concurrent.Executor;
 import dev.hardwood.internal.reader.batch.Dictionary;
 import dev.hardwood.internal.scan.StagedChunk;
 import dev.hardwood.internal.scan.StagedPage;
+import dev.hardwood.metadata.CompressionCodec;
 import dev.hardwood.metadata.Encoding;
 import dev.hardwood.metadata.PhysicalType;
 import dev.hardwood.reader.ParquetReadException;
 import dev.hardwood.schema.ColumnSchema;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 
 import static dev.hardwood.tornadovm.internal.DeviceKernels.PAGE_INTS;
 import static dev.hardwood.tornadovm.internal.DeviceKernels.RUN_INTS;
@@ -45,19 +47,30 @@ public final class PageTable {
             .withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final List<ColumnLayout> columns;
+    private final long hostBytes;
     private final long dataBytes;
     private final int pageCount;
     private final int runInts;
+    private final int hostRunInts;
     private final int vmapInts;
     private final int rows;
+    private final int compressedPages;
+    private final long compressedBytes;
+    private final CompressionCodec codec;
 
-    private PageTable(List<ColumnLayout> columns, long dataBytes, int pageCount, int runInts, int vmapInts, int rows) {
+    private PageTable(List<ColumnLayout> columns, long hostBytes, long dataBytes, int pageCount, int runInts, int hostRunInts,
+                      int vmapInts, int rows, int compressedPages, long compressedBytes, CompressionCodec codec) {
         this.columns = columns;
+        this.hostBytes = hostBytes;
         this.dataBytes = dataBytes;
         this.pageCount = pageCount;
         this.runInts = runInts;
+        this.hostRunInts = hostRunInts;
         this.vmapInts = vmapInts;
         this.rows = rows;
+        this.compressedPages = compressedPages;
+        this.compressedBytes = compressedBytes;
+        this.codec = codec;
     }
 
     /// Whether the device decodes `column`: a fixed-width flat column whose pages are all `PLAIN`
@@ -80,31 +93,109 @@ public final class PageTable {
     ///
     /// @throws ParquetReadException if a page's ids are malformed or name no dictionary entry
     public static PageTable of(List<StagedChunk> chunks) {
-        List<ColumnLayout> columns = new ArrayList<>(chunks.size());
-        long data = 0;
+        return ofRowGroups(List.of(chunks));
+    }
+
+    /// Lays out the staged chunks of consecutive row groups as one table: a column's pages run
+    /// through every row group in order, each row group's rows after the previous one's, and each
+    /// chunk keeps its own dictionary.
+    ///
+    /// @param rowGroups per row group, its staged chunks in column order
+    /// @throws ParquetReadException if a page's ids are malformed or name no dictionary entry, or a
+    ///         row group's columns disagree on its rows
+    public static PageTable ofRowGroups(List<List<StagedChunk>> rowGroups) {
+        int columnCount = rowGroups.get(0).size();
+        long[] bases = new long[rowGroups.size()];
+        long rows = 0;
+        for (int g = 0; g < rowGroups.size(); g++) {
+            List<StagedChunk> group = rowGroups.get(g);
+            if (group.size() != columnCount) {
+                throw new IllegalArgumentException("Row group " + g + " has " + group.size() + " columns, not "
+                        + columnCount);
+            }
+            long groupRows = -1;
+            for (StagedChunk chunk : group) {
+                if (!decodesOnDevice(chunk)) {
+                    throw new IllegalArgumentException("Column '" + chunk.column().fieldPath()
+                            + "' is not decoded on the device");
+                }
+                if (groupRows >= 0 && chunk.rows() != groupRows) {
+                    throw new ParquetReadException("Column '" + chunk.column().fieldPath() + "' has " + chunk.rows()
+                            + " rows, not the " + groupRows + " of the row group's other columns");
+                }
+                groupRows = chunk.rows();
+            }
+            bases[g] = rows;
+            rows += Math.max(groupRows, 0);
+        }
+        List<ColumnLayout> columns = new ArrayList<>(columnCount);
+        long host = 0;
+        long device = 0;
         int pages = 0;
         int runs = 0;
+        int deviceRuns = 0;
         int vmap = 0;
-        int rows = -1;
-        for (StagedChunk chunk : chunks) {
-            if (!decodesOnDevice(chunk)) {
-                throw new IllegalArgumentException("Column '" + chunk.column().fieldPath()
-                        + "' is not decoded on the device");
+        for (int c = 0; c < columnCount; c++) {
+            ColumnLayout column = new ColumnLayout(pages);
+            for (int g = 0; g < rowGroups.size(); g++) {
+                column.add(rowGroups.get(g).get(c), bases[g], host, device, runs, deviceRuns, vmap);
+                host = column.hostEnd;
+                device = column.deviceEnd;
+                runs = column.runEnd;
+                deviceRuns = column.deviceRunEnd;
+                vmap = column.vmapEnd;
             }
-            int chunkRows = Math.toIntExact(chunk.rows());
-            if (rows >= 0 && chunkRows != rows) {
-                throw new ParquetReadException("Column '" + chunk.column().fieldPath() + "' has " + chunkRows
-                        + " rows, not the " + rows + " of the row group's other columns");
-            }
-            rows = chunkRows;
-            ColumnLayout column = ColumnLayout.of(chunk, data, pages, runs, vmap);
             columns.add(column);
-            data = column.dataEnd;
             pages += column.pages.size();
-            runs = column.runEnd;
-            vmap = column.vmapEnd;
         }
-        return new PageTable(columns, data, pages, runs, vmap, Math.max(rows, 0));
+        // the pages the device decompresses follow the host's bytes in `data`, back to back
+        long base = align8(host);
+        int compressedPages = 0;
+        long compressedBytes = 0;
+        CompressionCodec codec = null;
+        for (ColumnLayout column : columns) {
+            for (PageLayout page : column.pages) {
+                if (page.page().compressed()) {
+                    int[] descriptor = page.descriptor();
+                    descriptor[DeviceKernels.P_VALUES] = Math.toIntExact(base + descriptor[DeviceKernels.P_VALUES]);
+                    descriptor[DeviceKernels.P_END] = Math.toIntExact(base + descriptor[DeviceKernels.P_END]);
+                    // the device's run slots follow the host's runs
+                    descriptor[DeviceKernels.P_RUN_START] += runs / RUN_INTS;
+                    page.compressedAt[0] = compressedBytes;
+                    page.compressedAt[1] = compressedPages;
+                    compressedBytes += page.page().values().limit();
+                    compressedPages++;
+                    if (codec != null && codec != page.page().codec()) {
+                        throw new IllegalArgumentException("Pages compressed with " + codec + " and "
+                                + page.page().codec() + " in one row group");
+                    }
+                    codec = page.page().codec();
+                }
+            }
+        }
+        return new PageTable(columns, host, base + device + ID_PADDING, pages, Math.addExact(runs, deviceRuns), runs,
+                vmap, Math.toIntExact(rows),
+                compressedPages, compressedBytes, codec);
+    }
+
+    /// The bytes of `data` the host writes: the dictionaries and the pages staged decompressed.
+    public long hostBytes() {
+        return hostBytes;
+    }
+
+    /// The pages whose value sections the device decompresses.
+    public int compressedPages() {
+        return compressedPages;
+    }
+
+    /// The compressed bytes of those pages, back to back.
+    public long compressedBytes() {
+        return compressedBytes;
+    }
+
+    /// The codec of those pages, `null` without any.
+    public CompressionCodec codec() {
+        return codec;
     }
 
     public long dataBytes() {
@@ -117,6 +208,12 @@ public final class PageTable {
 
     public int runInts() {
         return runInts;
+    }
+
+    /// The run ints the host writes: the runs of the pages it decompressed. The device's run slots
+    /// follow them.
+    public int hostRunInts() {
+        return hostRunInts;
     }
 
     public int vmapInts() {
@@ -144,16 +241,29 @@ public final class PageTable {
 
     /// Writes the layout into device buffers at least as large as it needs, one column per task of
     /// `executor`, and waits for them. The columns write disjoint ranges of each buffer.
-    public void write(ByteArray data, IntArray pages, IntArray runs, IntArray vmap, Executor executor) {
-        MemorySegment dataSegment = data.getSegment();
+    public void write(ByteArray host, ByteArray compressed, LongArray compressedOffsets, LongArray plainOffsets,
+                      IntArray pages, IntArray runs, IntArray vmap, Executor executor) {
+        MemorySegment hostSegment = host.getSegment();
+        MemorySegment compressedSegment = compressed.getSegment();
         MemorySegment pageSegment = pages.getSegment();
         MemorySegment runSegment = runs.getSegment();
         MemorySegment vmapSegment = vmap.getSegment();
         CompletableFuture<?>[] writes = new CompletableFuture<?>[columns.size()];
         for (int i = 0; i < writes.length; i++) {
             ColumnLayout column = columns.get(i);
-            writes[i] = CompletableFuture.runAsync(() -> column.write(dataSegment, pageSegment, runSegment,
-                    vmapSegment), executor);
+            writes[i] = CompletableFuture.runAsync(() -> column.write(hostSegment, compressedSegment, pageSegment,
+                    runSegment, vmapSegment), executor);
+        }
+        for (ColumnLayout column : columns) {
+            for (PageLayout page : column.pages) {
+                if (page.page().compressed()) {
+                    int k = Math.toIntExact(page.compressedAt[1]);
+                    compressedOffsets.set(k, page.compressedAt[0]);
+                    compressedOffsets.set(k + 1, page.compressedAt[0] + page.page().values().limit());
+                    plainOffsets.set(k, page.descriptor()[DeviceKernels.P_VALUES]);
+                    plainOffsets.set(k + 1, page.descriptor()[DeviceKernels.P_END]);
+                }
+            }
         }
         try {
             CompletableFuture.allOf(writes).join();
@@ -178,44 +288,81 @@ public final class PageTable {
         return (n + 7) & ~7L;
     }
 
-    /// One page as it lands in the buffers.
-    private record PageLayout(StagedPage page, int[] descriptor, int[] runs, int[] vmap, long valueBytesAt) {
+    /// One page as it lands in the buffers. A page the device decompresses keeps, in
+    /// `compressedAt`, its offset in the compressed buffer and its index among those pages.
+    private record PageLayout(StagedPage page, int[] descriptor, int[] runs, int[] vmap, long valueBytesAt,
+                              long[] compressedAt) {
     }
 
-    /// One column's dictionary and pages as they land in the buffers.
+    /// A chunk of a column and where its dictionary lands in the host's bytes.
+    private record ChunkPart(StagedChunk chunk, long dictionaryAt) {
+    }
+
+    /// One column's dictionaries and pages, over one or more row groups, as they land in the buffers.
     private static final class ColumnLayout {
 
-        final StagedChunk chunk;
         final int firstPage;
-        final long dictionaryAt;
+        final List<ChunkPart> parts = new ArrayList<>();
         final List<PageLayout> pages = new ArrayList<>();
         boolean hasNulls;
-        long dataEnd;
+        long hostEnd;
+        long deviceEnd;
         int runEnd;
+        int deviceRunEnd;
         int vmapEnd;
 
-        private ColumnLayout(StagedChunk chunk, int firstPage, long dictionaryAt) {
-            this.chunk = chunk;
+        private ColumnLayout(int firstPage) {
             this.firstPage = firstPage;
-            this.dictionaryAt = dictionaryAt;
         }
 
-        static ColumnLayout of(StagedChunk chunk, long dataAt, int firstPage, int runAt, int vmapAt) {
+        /// Lays out `chunk`, whose rows start at `base`: its dictionary and the pages staged
+        /// decompressed from `hostAt` in the host's bytes, the pages the device decompresses from
+        /// `deviceAt` in its own, back to back.
+        void add(StagedChunk chunk, long base, long hostAt, long deviceAt, int runAt, int deviceRunAt, int vmapAt) {
+            ColumnLayout layout = this;
             ColumnSchema column = chunk.column();
             int width = width(column.type());
             Dictionary dictionary = chunk.dictionary();
             int dictionarySize = dictionary == null ? 0 : dictionary.size();
-            ColumnLayout layout = new ColumnLayout(chunk, firstPage, dataAt);
-            long at = align8(dataAt + (long) dictionarySize * width);
+            parts.add(new ChunkPart(chunk, hostAt));
+            long at = align8(hostAt + (long) dictionarySize * width);
+            long device = deviceAt;
             int runs = runAt;
+            int deviceRuns = deviceRunAt;
             int vmap = vmapAt;
             for (StagedPage page : chunk.pages()) {
-                int sectionBytes = page.values().limit();
                 int[] descriptor = new int[PAGE_INTS];
-                descriptor[DeviceKernels.P_FIRST_ROW] = Math.toIntExact(page.firstRow());
+                descriptor[DeviceKernels.P_FIRST_ROW] = Math.toIntExact(base + page.firstRow());
                 descriptor[DeviceKernels.P_ROWS] = page.numValues();
-                descriptor[DeviceKernels.P_DICTIONARY] = Math.toIntExact(dataAt);
+                descriptor[DeviceKernels.P_DICTIONARY] = Math.toIntExact(hostAt);
                 descriptor[DeviceKernels.P_DICTIONARY_SIZE] = dictionarySize;
+                descriptor[DeviceKernels.P_VMAP] = -1;
+                if (page.compressed()) {
+                    // decompressed and, for ids, parsed on the device: offsets relative to the device's bytes
+                    descriptor[DeviceKernels.P_VALUES] = Math.toIntExact(device);
+                    descriptor[DeviceKernels.P_END] = Math.toIntExact(device + page.plainSize());
+                    descriptor[DeviceKernels.P_PARSE] = 1;
+                    descriptor[DeviceKernels.P_LEVELS] = page.levelsFirst() ? 1 : 0;
+                    descriptor[DeviceKernels.P_WIDTH] = width;
+                    if (page.encoding() == Encoding.PLAIN) {
+                        if ((long) page.nonNull() * width > page.plainSize()) {
+                            throw new ParquetReadException("PLAIN page of column '" + column.fieldPath() + "' holds "
+                                    + page.plainSize() + " bytes, fewer than its " + page.nonNull() + " values take");
+                        }
+                    }
+                    else {
+                        int capacity = page.nonNull() / 8 + 2;
+                        descriptor[DeviceKernels.P_ENCODING] = 1;
+                        descriptor[DeviceKernels.P_RUN_START] = deviceRuns / RUN_INTS;
+                        descriptor[DeviceKernels.P_RUN_CAPACITY] = capacity;
+                        deviceRuns = Math.addExact(deviceRuns, Math.multiplyExact(capacity, RUN_INTS));
+                    }
+                    layout.pages.add(new PageLayout(page, descriptor, new int[0], null, -1, new long[2]));
+                    device += page.plainSize();
+                    continue;
+                }
+                int sectionBytes = page.values().limit();
+                descriptor[DeviceKernels.P_END] = Math.toIntExact(at + sectionBytes);
                 int[] pageRuns = new int[0];
                 if (page.encoding() == Encoding.PLAIN) {
                     if ((long) page.nonNull() * width > sectionBytes) {
@@ -253,16 +400,14 @@ public final class PageTable {
                     vmap = Math.addExact(vmap, pageVmap.length);
                     layout.hasNulls = true;
                 }
-                else {
-                    descriptor[DeviceKernels.P_VMAP] = -1;
-                }
-                layout.pages.add(new PageLayout(page, descriptor, pageRuns, pageVmap, at));
+                layout.pages.add(new PageLayout(page, descriptor, pageRuns, pageVmap, at, null));
                 at = align8(at + sectionBytes + ID_PADDING);
             }
-            layout.dataEnd = at;
+            layout.hostEnd = at;
+            layout.deviceEnd = device;
             layout.runEnd = runs;
+            layout.deviceRunEnd = deviceRuns;
             layout.vmapEnd = vmap;
-            return layout;
         }
 
         /// For each row of `page`, the index of its value, -1 for a null.
@@ -276,19 +421,29 @@ public final class PageTable {
             return map;
         }
 
-        void write(MemorySegment data, MemorySegment pageSegment, MemorySegment runSegment,
+        void write(MemorySegment host, MemorySegment compressed, MemorySegment pageSegment, MemorySegment runSegment,
                    MemorySegment vmapSegment) {
-            writeDictionary(data);
+            for (ChunkPart part : parts) {
+                writeDictionary(host, part.chunk(), part.dictionaryAt());
+            }
             int pageIndex = firstPage;
             for (PageLayout page : pages) {
                 ByteBuffer values = page.page().values();
-                MemorySegment.copy(MemorySegment.ofBuffer(values.duplicate().position(0)), 0, data,
-                        page.valueBytesAt(), values.limit());
+                MemorySegment source = MemorySegment.ofBuffer(values.duplicate().position(0));
+                if (page.page().compressed()) {
+                    MemorySegment.copy(source, 0, compressed, page.compressedAt()[0], values.limit());
+                }
+                else {
+                    MemorySegment.copy(source, 0, host, page.valueBytesAt(), values.limit());
+                }
                 MemorySegment.copy(page.descriptor(), 0, pageSegment, ValueLayout.JAVA_INT,
                         (long) pageIndex * PAGE_INTS * Integer.BYTES, PAGE_INTS);
-                int runStart = page.descriptor()[DeviceKernels.P_RUN_START];
-                MemorySegment.copy(page.runs(), 0, runSegment, ValueLayout.JAVA_INT,
-                        (long) runStart * RUN_INTS * Integer.BYTES, page.runs().length);
+                // a page the device decompresses has no host runs: its slots follow the host's
+                if (page.runs().length > 0) {
+                    int runStart = page.descriptor()[DeviceKernels.P_RUN_START];
+                    MemorySegment.copy(page.runs(), 0, runSegment, ValueLayout.JAVA_INT,
+                            (long) runStart * RUN_INTS * Integer.BYTES, page.runs().length);
+                }
                 if (page.vmap() != null) {
                     MemorySegment.copy(page.vmap(), 0, vmapSegment, ValueLayout.JAVA_INT,
                             (long) page.descriptor()[DeviceKernels.P_VMAP] * Integer.BYTES, page.vmap().length);
@@ -297,7 +452,7 @@ public final class PageTable {
             }
         }
 
-        private void writeDictionary(MemorySegment data) {
+        private static void writeDictionary(MemorySegment data, StagedChunk chunk, long dictionaryAt) {
             Dictionary dictionary = chunk.dictionary();
             if (dictionary == null) {
                 return;

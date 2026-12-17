@@ -47,4 +47,9 @@ public class GpuRowGroupsEvent extends Event {
     @Label("Decoder")
     @Description("Who decoded the values: 'kernels' (TornadoVM kernels), 'cudf' (cuDF on the device) or 'host'")
     public String decoder;
+
+    @Label("Device-Decompressed Pages")
+    @Description("Data pages whose values were decompressed on the device (nvCOMP); the others were "
+            + "decompressed on the host")
+    public int deviceDecompressedPages;
 }

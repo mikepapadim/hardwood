@@ -98,6 +98,62 @@ class GpuAggregationTest extends AbstractJfrRecorderTest {
         return queries.stream();
     }
 
+    /// Dictionary-encoded pages compressed with ZSTD are decompressed on the device, their ids
+    /// parsed there, and the result is the host's.
+    @Test
+    void dictionaryPagesAreDecompressedOnTheDevice() throws IOException {
+        assertThat(sumIds(false)).as("pages decompressed on the device").isPositive();
+    }
+
+    /// Counts and sums the ids with the kernels, checks the result, and returns the pages decompressed
+    /// on the device.
+    private int sumIds(boolean shortRuns) throws IOException {
+        int rows = 90_000;
+        Path file = writeIds(rows, shortRuns);
+        long sum = 0;
+        for (int row = 0; row < rows; row++) {
+            sum += id(row, shortRuns);
+        }
+        AggregateResult result;
+        try (HardwoodContext context = HardwoodContext.create()) {
+            result = GpuAggregation.run(context, List.of(InputFile.of(file)), null,
+                    List.of(Aggregate.count(), Aggregate.sum("v")),
+                    GpuScanOptions.defaults().withDecoder(GpuScanOptions.Decoder.KERNELS)
+                            .withDeviceDecompressionMinBytes(0));
+        }
+        assertThat(result.getLong(0)).as("count").isEqualTo(rows);
+        assertThat(result.getLong(1)).as("sum").isEqualTo(sum);
+        awaitEvents();
+        List<RecordedEvent> reads = events("dev.hardwood.GpuRowGroups").toList();
+        assertThat(reads).extracting(e -> e.getString("decoder")).containsOnly(GpuRowGroupsEvent.DECODER_KERNELS);
+        return reads.stream().mapToInt(e -> e.getInt("deviceDecompressedPages")).sum();
+    }
+
+    private static long id(int row, boolean shortRuns) {
+        int block = row / 9;
+        if (!shortRuns) {
+            return row / 900 % 40;
+        }
+        return row % 9 == 0 ? block % 40 : block % 40 + 40;
+    }
+
+    private static Path writeIds(int rows, boolean shortRuns) throws IOException {
+        FileSchema schema = FileSchema.builder("ids").primitive("v", PhysicalType.INT64, RepetitionType.REQUIRED).build();
+        WriterConfig config = WriterConfig.builder()
+                .compression(Compression.zstd())
+                .dataPageVersion(DataPageVersion.V1)
+                .pageTargetRows(9_000)
+                .build();
+        Path path = Files.createTempFile(dir, "ids", ".parquet");
+        try (ParquetFileWriter writer = ParquetFileWriter.create(OutputFile.of(path), schema, config)) {
+            for (int i = 0; i < rows; i++) {
+                long value = id(i, shortRuns);
+                writer.rowWriter().writeRow(r -> r.setLong("v", value));
+            }
+        }
+        return path;
+    }
+
     @ParameterizedTest(name = "{0} {1} filter {2} {4}")
     @MethodSource("queries")
     void matchesTheFilteredRowReader(Compression compression, ColumnEncoding encoding, int index,

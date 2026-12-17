@@ -74,7 +74,7 @@ class GpuScanTest {
                 GpuScanOptions.Decoder.HOST)) {
             try (HardwoodContext context = HardwoodContext.create();
                  GpuScan scan = GpuScan.open(context, List.of(InputFile.of(file)), COLUMNS, null,
-                         GpuScanOptions.defaults().withDecoder(decoder))) {
+                         GpuScanOptions.defaults().withDeviceDecompressionMinBytes(0).withDecoder(decoder))) {
                 assertThat(scan.rows()).isEqualTo(ROWS);
                 int at = 0;
                 boolean onDevice = false;
@@ -103,7 +103,7 @@ class GpuScanTest {
         Expected two = Expected.read(second);
         try (HardwoodContext context = HardwoodContext.create();
              GpuScan scan = GpuScan.open(context, List.of(InputFile.of(first), InputFile.of(second)), COLUMNS, null,
-                     GpuScanOptions.defaults())) {
+                     GpuScanOptions.defaults().withDeviceDecompressionMinBytes(0))) {
             assertThat(scan.rows()).isEqualTo(ROWS + ROWS / 2);
             // the first file's rows come first, its row groups ending where it ends
             int at = 0;
@@ -124,7 +124,7 @@ class GpuScanTest {
         Path file = write(Compression.snappy(), DataPageVersion.V1, ColumnEncoding.AUTO, ROWS);
         try (HardwoodContext context = HardwoodContext.create();
              GpuScan scan = GpuScan.open(context, List.of(InputFile.of(file)), List.of("a", "d"),
-                     FilterPredicate.lt("d", 10.0), GpuScanOptions.defaults())) {
+                     FilterPredicate.lt("d", 10.0), GpuScanOptions.defaults().withDeviceDecompressionMinBytes(0))) {
             // d = row * 1.25 rises with the row, so only the first row group of 12,500 holds d < 10
             assertThat(scan.rows()).isEqualTo(12_500);
             assertThat(scan.next()).isTrue();
@@ -140,7 +140,7 @@ class GpuScanTest {
         Path file = write(Compression.uncompressed(), DataPageVersion.V1, ColumnEncoding.AUTO, 1_000);
         try (HardwoodContext context = HardwoodContext.create();
              GpuScan scan = GpuScan.open(context, List.of(InputFile.of(file)), List.of("a"), null,
-                     GpuScanOptions.defaults())) {
+                     GpuScanOptions.defaults().withDeviceDecompressionMinBytes(0))) {
             assertThat(scan.next()).isTrue();
             assertThatThrownBy(() -> scan.table().column("a").longs()).isInstanceOf(IllegalStateException.class)
                     .hasMessage("Column 'a' is INT32, its values are not a long[]");

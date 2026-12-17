@@ -60,8 +60,8 @@ try (PreparedAggregation query = GpuAggregation.prepare(context, reader.getFileS
 | Decoder | Row groups are |
 |---|---|
 | `AUTO` | read by cuDF where it reads every column of local files, otherwise as `KERNELS` |
-| `KERNELS` | read, decompressed and staged by Hardwood, decoded by TornadoVM kernels |
+| `KERNELS` | read and staged by Hardwood, decoded by TornadoVM kernels; for a large scan on an NVIDIA GPU with TornadoVM's nvCOMP library, ZSTD and Snappy pages are decompressed on the GPU, otherwise by Hardwood |
 | `CUDF` | read, decompressed and decoded by cuDF on the GPU |
 | `HOST` | decoded by Hardwood on the CPU, and computed there |
 
-Each read of row groups emits a `dev.hardwood.GpuRowGroups` JFR event naming the file, the row groups, their rows and the decoder that read them. `GpuScan` decodes columns on the GPU without aggregating them; its values stay on the device (`DeviceColumn.deviceValues()`) or are copied back on request (`DeviceColumn.longs()` and the other accessors).
+Each read of row groups emits a `dev.hardwood.GpuRowGroups` JFR event naming the file, the row groups, their rows, the decoder that read them and how many pages were decompressed on the GPU. `GpuScan` decodes columns on the GPU without aggregating them; its values stay on the device (`DeviceColumn.deviceValues()`) or are copied back on request (`DeviceColumn.longs()` and the other accessors).
