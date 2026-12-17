@@ -9,8 +9,11 @@ package dev.hardwood.internal.scan;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.params.ParameterizedTest;
@@ -27,6 +30,7 @@ import dev.hardwood.internal.TestDecodeBuffers;
 import dev.hardwood.internal.encoding.RleBitPackingHybridDecoder;
 import dev.hardwood.internal.reader.batch.Dictionary;
 import dev.hardwood.internal.reader.plan.FileMetadataCache;
+import dev.hardwood.metadata.CompressionCodec;
 import dev.hardwood.metadata.Encoding;
 import dev.hardwood.metadata.PhysicalType;
 import dev.hardwood.metadata.RepetitionType;
@@ -92,6 +96,110 @@ class ChunkStagerTest {
                 files.close();
             }
         }
+    }
+
+    static Stream<Arguments> deviceLayouts() {
+        List<Arguments> layouts = new ArrayList<>();
+        for (Compression compression : List.of(Compression.snappy(), Compression.zstd())) {
+            for (DataPageVersion version : DataPageVersion.values()) {
+                layouts.add(Arguments.of(compression, version));
+            }
+        }
+        return layouts.stream();
+    }
+
+    /// Staged for a decoder that decompresses ZSTD and Snappy itself, a page whose nulls are known
+    /// from its header or its chunk's statistics keeps its value section compressed, and that
+    /// section decompresses to the one staged for the host (after the levels, for a v1 page of a
+    /// nullable column). A page with nulls is staged decompressed, as for the host.
+    @ParameterizedTest
+    @MethodSource("deviceLayouts")
+    void pagesForADeviceDecompressorStayCompressed(Compression compression, DataPageVersion version)
+            throws IOException {
+        byte[] file = writeNullFree(compression, version);
+        try (HardwoodContextImpl context = (HardwoodContextImpl) HardwoodContext.create(4)) {
+            FileMetadataCache files = new FileMetadataCache(List.of(InputFile.of(ByteBuffer.wrap(file))), context);
+            try {
+                ScanPlan plan = ScanPlanner.plan(context, files, List.of("a", "b", "e"), null);
+                int compressed = 0;
+                for (ScanPlan.Unit unit : plan.units()) {
+                    List<StagedChunk> host = ChunkStager.stage(context, plan, unit);
+                    List<StagedChunk> device = ChunkStager.stage(context, plan, unit,
+                            Set.of(CompressionCodec.SNAPPY, CompressionCodec.ZSTD));
+                    for (int column = 0; column < host.size(); column++) {
+                        List<StagedPage> hostPages = host.get(column).pages();
+                        List<StagedPage> devicePages = device.get(column).pages();
+                        assertThat(devicePages).hasSameSizeAs(hostPages);
+                        for (int p = 0; p < hostPages.size(); p++) {
+                            StagedPage expected = hostPages.get(p);
+                            StagedPage page = devicePages.get(p);
+                            assertThat(page.firstRow()).isEqualTo(expected.firstRow());
+                            assertThat(page.numValues()).isEqualTo(expected.numValues());
+                            assertThat(page.encoding()).isEqualTo(expected.encoding());
+                            // column a holds nulls, which only its levels tell apart
+                            assertThat(page.compressed()).as("column " + column + " page " + p).isEqualTo(column != 0);
+                            if (!page.compressed()) {
+                                assertThat(bytes(page.values())).isEqualTo(bytes(expected.values()));
+                                continue;
+                            }
+                            compressed++;
+                            assertThat(page.nonNull()).isEqualTo(page.numValues());
+                            assertThat(page.levelsFirst()).isEqualTo(column == 2 && version == DataPageVersion.V1);
+                            byte[] plain = TestDecodeBuffers.decode(buffers -> context.decompressorFactory()
+                                    .getDecompressor(page.codec())
+                                    .decompress(page.values().duplicate(), page.plainSize(), new byte[page.plainSize()],
+                                            buffers));
+                            int from = 0;
+                            if (page.levelsFirst()) {
+                                from = 4 + ByteBuffer.wrap(plain).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
+                            }
+                            assertThat(Arrays.copyOfRange(plain, from, plain.length))
+                                    .isEqualTo(bytes(expected.values()));
+                        }
+                    }
+                }
+                assertThat(compressed).isPositive();
+            }
+            finally {
+                files.close();
+            }
+        }
+    }
+
+    private static byte[] bytes(ByteBuffer buffer) {
+        ByteBuffer from = buffer.duplicate().position(0);
+        byte[] out = new byte[from.limit()];
+        from.get(out);
+        return out;
+    }
+
+    /// Column a holds nulls; b is required; e is optional and never null.
+    private static byte[] writeNullFree(Compression compression, DataPageVersion version) throws IOException {
+        FileSchema schema = FileSchema.builder("scan")
+                .primitive("a", PhysicalType.INT32, RepetitionType.OPTIONAL)
+                .primitive("b", PhysicalType.INT64, RepetitionType.REQUIRED)
+                .primitive("e", PhysicalType.INT32, RepetitionType.OPTIONAL)
+                .build();
+        WriterConfig config = WriterConfig.builder()
+                .compression(compression)
+                .dataPageVersion(version)
+                .pageTargetRows(1_000)
+                .rowGroupTargetRows(4_000)
+                .build();
+        InMemoryOutputFile out = OutputFile.inMemory();
+        try (ParquetFileWriter writer = ParquetFileWriter.create(out, schema, config)) {
+            for (int i = 0; i < 8_000; i++) {
+                int row = i;
+                writer.rowWriter().writeRow(r -> {
+                    if (row % 5 != 0) {
+                        r.setInt("a", row * 3);
+                    }
+                    r.setLong("b", (row % 17) * 1_000L);
+                    r.setInt("e", row % 29);
+                });
+            }
+        }
+        return InMemoryFiles.toByteArray(out);
     }
 
     @ParameterizedTest

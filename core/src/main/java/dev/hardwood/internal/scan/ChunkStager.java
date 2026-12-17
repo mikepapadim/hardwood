@@ -12,12 +12,14 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 import dev.hardwood.InputFile;
 import dev.hardwood.internal.DecodeBuffers;
 import dev.hardwood.internal.HardwoodContextImpl;
+import dev.hardwood.internal.metadata.DataPageHeaderV2;
 import dev.hardwood.internal.metadata.PageHeader;
 import dev.hardwood.internal.reader.batch.BatchValueForm;
 import dev.hardwood.internal.reader.batch.Dictionary;
@@ -28,7 +30,10 @@ import dev.hardwood.internal.reader.decode.PageFormatProbe;
 import dev.hardwood.internal.reader.memory.WorkingSet;
 import dev.hardwood.metadata.ColumnChunk;
 import dev.hardwood.metadata.ColumnMetaData;
+import dev.hardwood.metadata.CompressionCodec;
+import dev.hardwood.metadata.Encoding;
 import dev.hardwood.metadata.PageType;
+import dev.hardwood.metadata.Statistics;
 import dev.hardwood.reader.ParquetReadException;
 import dev.hardwood.schema.ColumnSchema;
 
@@ -48,6 +53,18 @@ public final class ChunkStager {
     /// @return the staged chunks, in projection order
     public static List<StagedChunk> stage(HardwoodContextImpl context, ScanPlan plan, ScanPlan.Unit unit)
             throws IOException {
+        return stage(context, plan, unit, Set.of());
+    }
+
+    /// Stages every projected chunk of `unit` as [#stage(HardwoodContextImpl, ScanPlan, ScanPlan.Unit)]
+    /// does, but leaves compressed the value section of each data page the decoder decompresses
+    /// itself: a page compressed with one of `deviceCodecs`, in `PLAIN` or a dictionary encoding,
+    /// whose nulls are known without decompressing it (a v1 page of a required column, or a v2 page
+    /// whose header counts no null). Every other page is staged decompressed.
+    ///
+    /// @return the staged chunks, in projection order
+    public static List<StagedChunk> stage(HardwoodContextImpl context, ScanPlan plan, ScanPlan.Unit unit,
+                                          Set<CompressionCodec> deviceCodecs) throws IOException {
         List<CompletableFuture<StagedChunk>> futures = new ArrayList<>(plan.columns().size());
         for (int i = 0; i < plan.columns().size(); i++) {
             ColumnSchema column = plan.columns().get(i);
@@ -55,7 +72,7 @@ public final class ChunkStager {
             CompletableFuture<StagedChunk> future = new CompletableFuture<>();
             context.execute(buffers -> {
                 try {
-                    future.complete(stage(unit.file(), column, chunk, context, buffers));
+                    future.complete(stage(unit.file(), column, chunk, context, buffers, deviceCodecs));
                 }
                 catch (Throwable t) {
                     future.completeExceptionally(t);
@@ -76,8 +93,26 @@ public final class ChunkStager {
     ///         chunk's values
     public static StagedChunk stage(InputFile file, ColumnSchema column, ColumnChunk chunk,
                                     HardwoodContextImpl context, DecodeBuffers buffers) throws IOException {
+        return stage(file, column, chunk, context, buffers, Set.of());
+    }
+
+    /// Stages `chunk` as [#stage(InputFile, ColumnSchema, ColumnChunk, HardwoodContextImpl,
+    /// DecodeBuffers)] does, leaving compressed the value sections a decoder decompressing
+    /// `deviceCodecs` takes ([#stage(HardwoodContextImpl, ScanPlan, ScanPlan.Unit, Set)]).
+    public static StagedChunk stage(InputFile file, ColumnSchema column, ColumnChunk chunk,
+                                    HardwoodContextImpl context, DecodeBuffers buffers,
+                                    Set<CompressionCodec> deviceCodecs) throws IOException {
         List<StagedPage> pages = new ArrayList<>();
+        CompressionCodec codec = chunk.metaData().codec();
+        boolean deviceCodec = deviceCodecs.contains(codec);
+        Statistics statistics = chunk.metaData().statistics();
+        boolean nullFree = statistics != null && statistics.nullCount() != null && statistics.nullCount() == 0;
         Dictionary dictionary = walk(file, column, chunk, context, buffers, (decoder, page, pageDictionary, row) -> {
+            StagedPage compressed = deviceCodec ? compressed(page, column, codec, nullFree, pageDictionary, row) : null;
+            if (compressed != null) {
+                pages.add(compressed);
+                return compressed.numValues();
+            }
             PageDecoder.PageSections sections = decoder.sections(page, pageDictionary, new PageDecoder.LevelScratch(),
                     buffers);
             pages.add(new StagedPage(row, sections.numValues(), sections.nonNull(), sections.definitionLevels(),
@@ -85,6 +120,54 @@ public final class ChunkStager {
             return sections.numValues();
         });
         return new StagedChunk(column, dictionary, pages, chunk.metaData().numValues());
+    }
+
+    /// `page` staged with its value section still compressed, or `null` when the page must be
+    /// decompressed to stage it: its nulls are not known without its levels, its encoding is neither
+    /// `PLAIN` nor a dictionary encoding with a dictionary before it, or its values are not compressed.
+    /// A v1 page of a nullable column is known null-free when its chunk's statistics count no null
+    /// (`nullFree`); its levels, compressed with its values, are then skipped once decompressed.
+    private static StagedPage compressed(DataPage page, ColumnSchema column, CompressionCodec codec,
+                                         boolean nullFree, Dictionary dictionary, long row) {
+        PageHeader header = page.header();
+        int levelBytes = 0;
+        boolean levelsFirst = false;
+        int numValues;
+        int nonNull;
+        Encoding encoding;
+        if (header.type() == PageType.DATA_PAGE) {
+            if (column.maxDefinitionLevel() > 0) {
+                if (!nullFree || header.dataPageHeader().definitionLevelEncoding() != Encoding.RLE) {
+                    return null;
+                }
+                levelsFirst = true;
+            }
+            numValues = header.dataPageHeader().numValues();
+            nonNull = numValues;
+            encoding = header.dataPageHeader().encoding();
+        }
+        else {
+            DataPageHeaderV2 v2 = header.dataPageHeaderV2();
+            if (v2.numNulls() != 0 || !v2.isCompressed()) {
+                return null;
+            }
+            levelBytes = Math.addExact(v2.definitionLevelsByteLength(), v2.repetitionLevelsByteLength());
+            numValues = v2.numValues();
+            nonNull = numValues;
+            encoding = v2.encoding();
+        }
+        boolean dictionaryEncoded = encoding == Encoding.RLE_DICTIONARY || encoding == Encoding.PLAIN_DICTIONARY;
+        if (encoding != Encoding.PLAIN && !(dictionaryEncoded && dictionary != null)) {
+            return null;
+        }
+        int compressedBytes = header.compressedPageSize() - levelBytes;
+        int plainBytes = header.uncompressedPageSize() - levelBytes;
+        if (compressedBytes <= 0 || plainBytes < 0) {
+            throw new ParquetReadException("Data page of column '" + column.fieldPath() + "' has " + levelBytes
+                    + " level bytes, more than its " + header.compressedPageSize() + " compressed bytes");
+        }
+        ByteBuffer values = page.bytes().slice(page.headerSize() + levelBytes, compressedBytes);
+        return new StagedPage(row, numValues, nonNull, null, encoding, values, codec, plainBytes, levelsFirst);
     }
 
     /// Decodes column `columnIndex` of `unit` on the host as [#decode(InputFile, ColumnSchema,
